@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to re-publish (skip tagging)'
+        description: 'Existing release tag whose delivery should be retried (skips tagging)'
         required: false
 
 permissions: {}
@@ -18,7 +18,7 @@ concurrency:
 jobs:
   tag:
     name: Check and tag
-    if: github.event_name != 'workflow_dispatch' || !inputs.tag
+    if: github.ref == 'refs/heads/master' && (github.event_name != 'workflow_dispatch' || inputs.tag == '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -27,7 +27,7 @@ jobs:
       # renovate: datasource=github-releases depName=orhun/git-cliff
       CLIFF_VERSION: v2.14.2
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.push.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,51 +51,61 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -o pipefail
+          set -euo pipefail
           git-cliff --unreleased --strip all > RELEASE_NOTES.md
-          echo "VERSION=$(git-cliff --bumped-version)" >> "$GITHUB_ENV"
           if [ ! -s RELEASE_NOTES.md ]; then
             echo "No unreleased commits; nothing to release"
             exit 0
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          version="$(git-cliff --bumped-version)"
+          if ! printf '%s' "$version" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::git-cliff produced an invalid version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify required CI passed on the candidate SHA
         if: steps.version.outputs.version != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          sha="$GITHUB_SHA"
-          missing=0
+          failed=0
           for check in linters spec; do
-            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs" \
-              --jq ".check_runs[] | select(.name == \"$check\") | .conclusion" \
-              | head -1)
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.name == \"$check\" and .app.slug == \"github-actions\")] | sort_by(.started_at) | last | .conclusion // \"missing\"")
             if [ "$conclusion" != "success" ]; then
-              echo "Required check '$check' on $sha is '$conclusion' (expected success)"
-              missing=1
+              echo "Required check '$check' on $GITHUB_SHA is '$conclusion' (expected success)"
+              failed=1
             fi
           done
-          if [ "$missing" -eq 1 ]; then
-            echo "Not all required checks passed on $sha; aborting release"
+          if [ "$failed" -eq 1 ]; then
+            echo "::error::Required checks did not all pass on the candidate SHA"
             exit 1
           fi
-          echo "All required checks passed on $sha"
+          echo "All required checks passed on $GITHUB_SHA"
       - name: Tag the release
+        id: push
         if: steps.version.outputs.version != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
+          head="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/master | cut -f1)"
+          if [ "$head" != "$GITHUB_SHA" ]; then
+            echo "::error::master moved since the checks were verified; re-run to reevaluate"
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag --cleanup=verbatim -F RELEASE_NOTES.md -- "$VERSION" "$GITHUB_SHA"
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$VERSION"
+          echo "tag=$VERSION" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish release
     needs: tag
-    if: always() && (needs.tag.outputs.version != '' || inputs.tag != '')
+    if: github.ref == 'refs/heads/master' && !cancelled() && (needs.tag.outputs.tag != '' || inputs.tag != '')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -104,28 +114,48 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Determine tag
-        id: tag
+      - name: Verify the tag
+        id: verify
         env:
           INPUT_TAG: ${{ inputs.tag }}
-          TAG_VERSION: ${{ needs.tag.outputs.version }}
+          TAG_FROM_JOB: ${{ needs.tag.outputs.tag }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            echo "tag=$INPUT_TAG" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=$TAG_VERSION" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          tag="${INPUT_TAG:-$TAG_FROM_JOB}"
+          if ! printf '%s' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The tag name is not a valid release version"
+            exit 1
           fi
+          git fetch --force origin master "refs/tags/$tag:refs/tags/$tag"
+          if [ "$(git cat-file -t "refs/tags/$tag")" != "tag" ]; then
+            echo "::error::The tag is not annotated; the gated path always creates annotated tags"
+            exit 1
+          fi
+          commit="$(git rev-parse "refs/tags/$tag^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" origin/master; then
+            echo "::error::The tag does not point into master history"
+            exit 1
+          fi
+          git checkout --detach "$commit"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.tag.outputs.tag }}
+          TAG: ${{ steps.verify.outputs.tag }}
         run: |
           set -euo pipefail
-          git fetch --tags
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; verifying"
-            gh release view "$TAG"
-          else
-            gh release create "$TAG" --verify-tag --title "$TAG" --notes-from-tag
-            echo "Published release $TAG"
-          fi
+          state="$(gh release list --limit 200 --json tagName,isDraft \
+            | jq -r --arg t "$TAG" '.[] | select(.tagName == $t) | .isDraft')"
+          case "$state" in
+            "")
+              gh release create "$TAG" --verify-tag --title "$TAG" --notes-from-tag
+              echo "Published release $TAG"
+              ;;
+            false)
+              echo "Release $TAG is already published; nothing to do"
+              ;;
+            *)
+              echo "::error::A draft release already exists for this tag; resolve it manually"
+              exit 1
+              ;;
+          esac

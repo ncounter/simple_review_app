@@ -39,8 +39,8 @@ bundle exec rubocop
 
 - Releases are cut automatically on a monthly schedule by the `release` workflow, which tags the latest `master` SHA after required CI passes and publishes a GitHub release.
 - Any change with a conventional commit (feat, fix, chore, etc.) qualifies for the next release.
-- For an urgent release, trigger the `release` workflow manually via `workflow_dispatch`.
-- To retry a failed publish, pass the existing tag name as the `tag` input to the `release` workflow.
+- For an urgent release, trigger the `release` workflow manually via `workflow_dispatch` from `master`; it applies the same gates (`linters` and `spec` must have passed on that commit).
+- To retry a failed publish, pass the existing tag name as the `tag` input to the `release` workflow. Do not create release tags by hand; only the workflow may.
 
 ## Pull request process
 
